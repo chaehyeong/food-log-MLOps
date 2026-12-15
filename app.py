@@ -1,17 +1,48 @@
 from pathlib import Path
-import json, sqlite3, uuid
+import json, os, sqlite3, threading, uuid
 from datetime import date
 from fastapi import FastAPI, File, Form, UploadFile, HTTPException
-from fastapi.responses import HTMLResponse, FileResponse
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from model import classify
+from model import classify, warmup, MODEL_ID, MODEL_REVISION
 
 ROOT = Path(__file__).parent
 DATA = ROOT / "data"
 UPLOADS = DATA / "uploads"
 DB = DATA / "foodlog.sqlite3"
 UPLOADS.mkdir(parents=True, exist_ok=True)
+# 이미지 빌드 시 GIT_SHA build-arg로 주입되는 배포 revision
+APP_REVISION = os.getenv("APP_REVISION", "unknown")
 app = FastAPI(title="오늘 뭐 먹었지?")
+_model_state = {"ready": False, "model": None, "error": None}
+
+def _warm_model():
+    try:
+        _model_state["model"] = warmup(); _model_state["ready"] = True
+    except Exception as e:  # /healthz가 503과 원인을 보여주도록 기록
+        _model_state["error"] = f"{type(e).__name__}: {e}"
+
+@app.on_event("startup")
+def _start_warmup():
+    threading.Thread(target=_warm_model, name="model-warmup", daemon=True).start()
+
+@app.middleware("http")
+async def _revision_header(request, call_next):
+    response = await call_next(request)
+    response.headers["X-App-Revision"] = APP_REVISION
+    return response
+
+@app.get("/api/version")
+def version():
+    return {"revision": APP_REVISION, "model": f"{MODEL_ID}@{MODEL_REVISION}"}
+
+@app.get("/healthz")
+def healthz():
+    """모델 사전 로드가 끝난 뒤에만 200. 로드 중이거나 실패하면 503."""
+    if _model_state["ready"]:
+        return {"status": "ok", "revision": APP_REVISION, "model": _model_state["model"]}
+    status = "error" if _model_state["error"] else "loading"
+    return JSONResponse({"status": status, "revision": APP_REVISION, "detail": _model_state["error"]}, status_code=503)
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 
 def conn():

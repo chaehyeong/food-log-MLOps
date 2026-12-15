@@ -32,6 +32,8 @@ jobs:
         with:
           context: .
           push: true
+          build-args: |
+            GIT_SHA=${{ github.sha }}
           tags: |
             ${{ env.IMAGE_NAME }}:latest
             ${{ env.IMAGE_NAME }}:${{ github.sha }}
@@ -42,12 +44,17 @@ jobs:
     name: Deploy to local Docker host
     needs: build-and-push
     runs-on: [self-hosted, Windows, X64]
-    timeout-minutes: 15
+    timeout-minutes: 20
+    # 한 호스트에서 blue/green 전환이 겹치지 않도록 배포를 직렬화한다.
+    concurrency:
+      group: deploy-local-docker-host
+      cancel-in-progress: false
     env:
       IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/food-log-mlops:${{ github.sha }}
-      CONTAINER: food-log-mlops
-      BACKUP_CONTAINER: food-log-mlops-previous
     steps:
+      - name: Check out deploy scripts
+        uses: actions/checkout@v4
+
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
         with:
@@ -58,54 +65,27 @@ jobs:
         shell: powershell
         run: docker pull $env:IMAGE
 
-      - name: Replace container and verify service
+      # 전(20회) -> 중(probe를 돌리며 blue-green.ps1) -> 후(20회)를 한 step에서 실행하고
+      # GITHUB_STEP_SUMMARY 맨 위에 결과 한 줄과 Before / during / after 표를 기록한다.
+      # 측정 원본(CSV, summary.md)은 runner 호스트의 작업 폴더에도 남긴다.
+      - name: Blue-green deploy with before/during/after probe
         shell: powershell
         run: |
-          $ErrorActionPreference = 'Stop'
-          $container = $env:CONTAINER
-          $backup = $env:BACKUP_CONTAINER
-          $image = $env:IMAGE
-          $hadPrevious = $false
+          $workDir = Join-Path $env:RUNNER_WORKSPACE "zero-downtime\$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          & powershell -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\deploy\measure-deploy.ps1" `
+            -Image $env:IMAGE -ExpectedRevision $env:GITHUB_SHA `
+            -WorkDir $workDir -SummaryPath $env:GITHUB_STEP_SUMMARY
+          $code = $LASTEXITCODE
+          "PROBE_DIR=$workDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          exit $code
 
-          if (docker ps -a --format '{{.Names}}' | Select-String -SimpleMatch $backup) {
-            docker rm -f $backup | Out-Null
-          }
-          if (docker ps -a --format '{{.Names}}' | Select-String -SimpleMatch $container) {
-            docker stop $container | Out-Null
-            docker rename $container $backup
-            $hadPrevious = $true
-          }
-
-          try {
-            docker run -d --name $container --restart unless-stopped `
-              -p 8000:8000 -v food-log-mlops-data:/app/data $image | Out-Null
-
-            $ready = $false
-            for ($i = 0; $i -lt 30; $i++) {
-              Start-Sleep -Seconds 2
-              $state = docker inspect -f '{{.State.Status}}' $container 2>$null
-              if ($state -eq 'exited' -or $state -eq 'dead') { throw 'New container exited during startup.' }
-              try {
-                Invoke-WebRequest -Uri 'http://127.0.0.1:8000/docs' -UseBasicParsing -TimeoutSec 3 | Out-Null
-                $ready = $true
-                break
-              } catch {}
-            }
-            if (-not $ready) { throw 'Service did not respond on http://127.0.0.1:8000/docs.' }
-
-            if ($hadPrevious) { docker rm -f $backup | Out-Null }
-            Write-Host "Deployment verified: $image"
-          } catch {
-            Write-Host 'Deployment failed. Container logs:'
-            docker logs $container 2>&1
-            docker rm -f $container 2>$null
-            if ($hadPrevious) {
-              docker rename $backup $container
-              docker start $container | Out-Null
-              Write-Host 'Previous container restored.'
-            }
-            throw
-          }
+      - name: Upload probe results
+        if: always() && env.PROBE_DIR != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: zero-downtime-probe-${{ github.sha }}
+          path: ${{ env.PROBE_DIR }}
+          if-no-files-found: ignore
 
       - name: Write evaluation and deployment summary
         if: always()
@@ -116,8 +96,8 @@ jobs:
 
           | 항목 | 결과 |
           |---|---|
-          | 검증 주소 | http://127.0.0.1:8000 |
-          | 검증 시각 (UTC) | $(Get-Date -AsUTC -Format 'yyyy-MM-dd HH:mm:ss') |
+          | 고정 주소 (nginx blue-green) | http://127.0.0.1:8000 |
+          | 검증 시각 (UTC) | $([DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss')) |
           | 배포 이미지 | $env:IMAGE |
           | 모델 revision | d38f4f74b4b5d1a9de3e74161b84486ea7e9db8e |
           | Docker 모델 스모크 테스트 | 통과 |
@@ -138,7 +118,6 @@ jobs:
           - 학습 데이터와 최종 평가 데이터는 분리했습니다(30/70).
           - 평가 이미지는 Git에 커밋하지 않았습니다.
           - Runner 및 평가 캐시는 Git에 커밋하지 않았습니다.
-          - 배포 전 컨테이너가 실행 중이었다면 새 컨테이너 교체 중 잠시 검증 공백이 발생할 수 있습니다. 현재 배포 단계는 기존 컨테이너를 중지한 뒤 새 컨테이너를 시작하는 방식이므로 완전한 무중단 배포로 보장하지 않습니다.
           - 이 Summary는 재현된 로컬 평가 결과와 이번 배포 검증 결과를 함께 기록합니다.
           "@
           $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append

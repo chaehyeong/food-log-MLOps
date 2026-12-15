@@ -1,0 +1,3 @@
+# Files copied into Linux containers must keep LF line endings.
+deploy/*.conf text eol=lf
+Dockerfile text eol=lf
